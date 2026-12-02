@@ -1,0 +1,9 @@
+[project]
+name = "iolaus"
+version = "0.1.0"
+description = "Vetting lifetime and locking fixes in the Linux kernel"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+iolaus = "iolaus.cli:main"

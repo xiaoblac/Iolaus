@@ -1,0 +1,37 @@
+diff -ruN a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c	2026-12-02 00:10:58.508133531 -0800
++++ b/kernel/sys.c	2026-12-02 00:10:58.518133531 -0800
+@@ -76,6 +76,7 @@
+ #include <asm/unistd.h>
+ 
+ #include <trace/events/task.h>
++#include <linux/iolaus.h>
+ 
+ #include "uid16.h"
+ 
+@@ -987,7 +988,25 @@
+ {
+ 	int pid;
+ 
++	/* Iolaus smoke test: only tasks named iolaus-* take part. */
++	if (!strncmp(current->comm, "iolaus-", 7)) {
++		iolaus_point("smoke:getppid");
++		if (!strcmp(current->comm, "iolaus-uaf")) {
++			int * volatile p = kmalloc(sizeof(*p), GFP_KERNEL);
++
++			kfree(p);
++			pid = READ_ONCE(*p);
++		}
++		if (!strcmp(current->comm, "iolaus-leak")) {
++			void * volatile leak = kmalloc(64, GFP_KERNEL);
++
++			(void)leak;
++		}
++	}
++
+ 	rcu_read_lock();
++	if (!strncmp(current->comm, "iolaus-", 7))
++		iolaus_point("smoke:getppid-rcu");	/* cannot sleep here */
+ 	pid = task_tgid_vnr(rcu_dereference(current->real_parent));
+ 	rcu_read_unlock();
+ 

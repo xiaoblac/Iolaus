@@ -1,0 +1,4 @@
+{
+  "steps": ["user:b", "user:a", "smoke:getppid", "user:b2", "smoke:getppid-rcu"],
+  "timeout_ms": 10000
+}
