@@ -80,6 +80,56 @@ def parse_output(text: str) -> tuple:
     return message, trace, stats
 
 
+def run_tlc(java: str, jar: Path, model: Path, spec: str, cfg: str, scratch: Path,
+            workers: int, timeout: int, heap: str) -> tuple:
+    """Run TLC in tool mode on model/spec with model/cfg.
+
+    Returns (exit status or None on timeout, output). scratch holds TLC's
+    java.io.tmpdir and metadir: TLC unpacks its standard modules into the
+    tmpdir, which must exist, and two TLC runs must not share it.
+    """
+    (scratch / "tmp").mkdir(parents=True)
+    cmd = [java, "-XX:+UseParallelGC", f"-Xmx{heap}", f"-Djava.io.tmpdir={scratch / 'tmp'}",
+           f"-DTLA-Library={LIBRARY}", "-cp", str(jar), "tlc2.TLC", "-tool",
+           "-workers", str(workers), "-metadir", str(scratch / "meta"), "-config", cfg, spec]
+    try:
+        p = subprocess.run(cmd, cwd=model, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout)
+        code, output = p.returncode, p.stdout.decode(errors="replace")
+    except subprocess.TimeoutExpired as e:
+        code, output = None, (e.stdout or b"").decode(errors="replace")
+    shutil.rmtree(scratch / "tmp", ignore_errors=True)
+    shutil.rmtree(scratch / "meta", ignore_errors=True)
+    return code, output
+
+
+def outcome(code) -> str:
+    if code is None:
+        return "timeout"
+    if code == 0:
+        return "no_violation"
+    return "violation" if code in VIOLATIONS else "error"
+
+
+def violation_name(code, message) -> str:
+    name = re.match(r"(?:Invariant|Action property|Temporal properties) (\S+)", message or "")
+    return name.group(1) if name else VIOLATIONS[code]
+
+
+def snapshot(spec: Path, cfg: Path, fixes: str, model: Path) -> tuple:
+    """Copy the spec's directory and the config into model/, with the FIX_*
+    constants set. Returns (model dir, name of the config to run, FIX_*
+    values, model hash)."""
+    model.mkdir(parents=True)
+    for f in spec.parent.glob("*.tla"):
+        shutil.copy(f, model / f.name)
+    text, values = set_fixes(cfg.read_text(), fixes)
+    run_cfg = "run-" + cfg.name
+    (model / run_cfg).write_text(text)
+    (model / cfg.name).write_text(cfg.read_text())
+    return model, run_cfg, values, model_sha(model, cfg.name)
+
+
 def check(run: Path, spec: Path, cfg: Path, fixes: str, workers: int, timeout: int,
           heap: str) -> dict:
     case = Case(run)
@@ -89,52 +139,27 @@ def check(run: Path, spec: Path, cfg: Path, fixes: str, workers: int, timeout: i
     rid = ledger.start("tlc", {"spec": str(spec), "cfg": str(cfg), "fixes": fixes,
                                "workers": workers, "timeout": timeout, "heap": heap}, inputs)
     out = case.records / "tlc" / rid
-    model = out / "model"
-    model.mkdir(parents=True)
-    for f in spec.parent.glob("*.tla"):
-        shutil.copy(f, model / f.name)
-    text, values = set_fixes(cfg.read_text(), fixes)
-    run_cfg = model / ("run-" + cfg.name)
-    run_cfg.write_text(text)
-    (model / cfg.name).write_text(cfg.read_text())
+    model, run_cfg, values, msha = snapshot(spec, cfg, fixes, out / "model")
     result = {"id": rid, "dir": str(out), "fixes_mode": fixes, "fixes": values,
-              "model_sha256": model_sha(model, cfg.name)}
+              "model_sha256": msha}
     if fixes != "as-is" and not values:
         result["error"] = f"--fixes {fixes}: {cfg.name} assigns no FIX_* constant"
         ledger.end(rid, "failed", result)
         return result
 
-    (out / "tmp").mkdir()
-    cmd = [case.java, "-XX:+UseParallelGC", f"-Xmx{heap}", f"-Djava.io.tmpdir={out / 'tmp'}",
-           f"-DTLA-Library={LIBRARY}", "-cp", str(case.tla2tools), "tlc2.TLC", "-tool",
-           "-workers", str(workers), "-metadir", str(out / "meta"),
-           "-config", run_cfg.name, spec.name]
-    try:
-        p = subprocess.run(cmd, cwd=model, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=timeout)
-        code, output = p.returncode, p.stdout.decode(errors="replace")
-    except subprocess.TimeoutExpired as e:
-        code, output = None, (e.stdout or b"").decode(errors="replace")
+    code, output = run_tlc(case.java, case.tla2tools, model, spec.name, run_cfg,
+                           out / "scratch", workers, timeout, heap)
     (out / "tlc.out").write_text(output)
-    shutil.rmtree(out / "tmp", ignore_errors=True)
-    shutil.rmtree(out / "meta", ignore_errors=True)
 
     message, trace, stats = parse_output(output)
     (out / "trace.json").write_text(json.dumps(trace, indent=2))
-    result.update(exit=code, stats=stats, output=str(out / "tlc.out"))
-    if code is None:
-        result["outcome"] = "timeout"
-    elif code == 0:
-        result["outcome"] = "no_violation"
-    elif code in VIOLATIONS:
-        name = re.match(r"(?:Invariant|Action property|Temporal properties) (\S+)", message or "")
-        result.update(outcome="violation",
-                      violation={"kind": VIOLATIONS[code], "message": message,
-                                 "name": name.group(1) if name else VIOLATIONS[code]},
+    result.update(exit=code, stats=stats, output=str(out / "tlc.out"), outcome=outcome(code))
+    if result["outcome"] == "violation":
+        result.update(violation={"kind": VIOLATIONS[code], "message": message,
+                                 "name": violation_name(code, message)},
                       trace=str(out / "trace.json"),
                       actions=[s["action"] for s in trace])
-    else:
-        result["outcome"] = "error"
+    elif result["outcome"] == "error":
         result["error"] = f"TLC exited with {code}; see {out / 'tlc.out'}"
     ledger.end(rid, "failed" if result["outcome"] == "error" else "ok", result)
     return result
