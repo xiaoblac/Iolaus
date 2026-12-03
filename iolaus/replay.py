@@ -43,6 +43,19 @@ def _status(line: str) -> dict:
     return out
 
 
+def compile_trigger(trigger: Path, binary: Path) -> str | None:
+    """Build the trigger statically on the host (or copy a prebuilt binary).
+    Returns an error message, or None."""
+    if trigger.suffix != ".c":
+        shutil.copy(trigger, binary)
+        return None
+    cc = subprocess.run(["gcc", "-static", "-O1", "-g", "-pthread",
+                         "-I", str(REPO / "guest"), "-o", str(binary), str(trigger)],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (binary.parent / "compile.log").write_bytes(cc.stdout)
+    return "trigger does not compile:\n" + _text(cc.stdout) if cc.returncode else None
+
+
 def replay(run: Path, build: str, trigger: Path, trigger_args: list, schedule: Path | None,
            kmemleak: bool, timeout: int, cpus: int, cmdline: str) -> dict:
     case = Case(run)
@@ -69,17 +82,11 @@ def replay(run: Path, build: str, trigger: Path, trigger_args: list, schedule: P
     result = {"id": rid, "build": build, "dir": str(out)}
 
     binary = out / "trigger"
-    if trigger.suffix == ".c":
-        cc = subprocess.run(["gcc", "-static", "-O1", "-g", "-pthread",
-                             "-I", str(REPO / "guest"), "-o", str(binary), str(trigger)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (out / "compile.log").write_bytes(cc.stdout)
-        if cc.returncode:
-            result["error"] = "trigger does not compile:\n" + _text(cc.stdout)
-            ledger.end(rid, "failed", result)
-            return result
-    else:
-        shutil.copy(trigger, binary)
+    err = compile_trigger(trigger, binary)
+    if err:
+        result["error"] = err
+        ledger.end(rid, "failed", result)
+        return result
 
     console = out / "console.log"
     try:

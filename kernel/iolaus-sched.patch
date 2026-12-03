@@ -1,7 +1,7 @@
 diff -ruN a/include/linux/iolaus.h b/include/linux/iolaus.h
 --- a/include/linux/iolaus.h	1969-12-31 16:00:00.000000000 -0800
-+++ b/include/linux/iolaus.h	2026-12-02 00:04:22.028119896 -0800
-@@ -0,0 +1,16 @@
++++ b/include/linux/iolaus.h	2026-12-02 19:18:09.442081313 -0800
+@@ -0,0 +1,23 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_IOLAUS_H
 +#define _LINUX_IOLAUS_H
@@ -9,19 +9,26 @@ diff -ruN a/include/linux/iolaus.h b/include/linux/iolaus.h
 +/*
 + * Named schedule point. While a schedule is armed, a task reaching a point
 + * listed in it waits until all earlier steps have passed. Points not listed
-+ * in the remaining schedule pass immediately.
++ * in the remaining schedule pass immediately. While tracing is on, every
++ * point reached is recorded, with the object it concerns (NULL for none),
++ * so that traces can be split per object.
 + */
 +#ifdef CONFIG_IOLAUS
-+void iolaus_point(const char *name);
++void iolaus_point_obj(const char *name, const void *obj);
 +#else
-+static inline void iolaus_point(const char *name) { }
++static inline void iolaus_point_obj(const char *name, const void *obj) { }
 +#endif
++
++static inline void iolaus_point(const char *name)
++{
++	iolaus_point_obj(name, NULL);
++}
 +
 +#endif /* _LINUX_IOLAUS_H */
 diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 --- a/kernel/iolaus.c	1969-12-31 16:00:00.000000000 -0800
-+++ b/kernel/iolaus.c	2026-12-02 00:22:51.847158062 -0800
-@@ -0,0 +1,327 @@
++++ b/kernel/iolaus.c	2026-12-02 19:18:28.657081974 -0800
+@@ -0,0 +1,374 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Iolaus schedule points: enforce a given order on named points so that a
@@ -35,12 +42,18 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 + *   disarm      write: stop enforcing; waiting tasks continue.
 + *   timeout_ms  how long a task waits for its turn before the schedule is
 + *               abandoned (default 10000).
-+ *   status      armed, cursor, step count, whether a wait timed out.
-+ *   events      one line per event: seq ts_ns cpu pid comm kind step name,
-+ *               kind A = arrived and claimed a step, P = passed its step,
++ *   trace       1: record every point reached (kind E), whether or not a
++ *               schedule is armed; nothing waits because of tracing.
++ *   clear       write: drop the recorded events.
++ *   status      armed, cursor, step count, whether a wait timed out,
++ *               tracing, event count.
++ *   events      one line per event: seq ts_ns cpu pid comm kind step obj name,
++ *               kind E = reached while tracing,
++ *               A = arrived and claimed a step, P = passed its step,
 + *               F = point not in the remaining schedule, passed freely,
 + *               T = timed out waiting (schedule abandoned),
 + *               D = released because the schedule was disarmed.
++ *               obj is the object pointer given to iolaus_point_obj(), or 0.
 + *
 + * A task arriving at a point claims the first unclaimed step with that name
 + * at or after the cursor, then waits until the cursor reaches that step. In
@@ -66,7 +79,7 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +
 +#define IOLAUS_NAME_LEN		64
 +#define IOLAUS_MAX_STEPS	256
-+#define IOLAUS_MAX_EVENTS	4096
++#define IOLAUS_MAX_EVENTS	65536
 +
 +struct iolaus_step {
 +	char name[IOLAUS_NAME_LEN];
@@ -80,19 +93,20 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	char comm[TASK_COMM_LEN];
 +	char kind;
 +	int step;
++	unsigned long obj;
 +	char name[IOLAUS_NAME_LEN];
 +};
 +
 +static DEFINE_RAW_SPINLOCK(iolaus_lock);
 +static DECLARE_WAIT_QUEUE_HEAD(iolaus_wq);
 +static struct iolaus_step iolaus_steps[IOLAUS_MAX_STEPS];
-+static struct iolaus_event iolaus_events[IOLAUS_MAX_EVENTS];
++static struct iolaus_event *iolaus_events;
 +static int iolaus_nsteps, iolaus_cursor, iolaus_nevents, iolaus_dropped;
-+static bool iolaus_armed, iolaus_failed;
++static bool iolaus_armed, iolaus_failed, iolaus_tracing;
 +static u32 iolaus_timeout_ms = 10000;
 +
 +/* Caller holds iolaus_lock. */
-+static void iolaus_log(char kind, int step, const char *name)
++static void iolaus_log(char kind, int step, const char *name, const void *obj)
 +{
 +	struct iolaus_event *ev;
 +
@@ -109,20 +123,23 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	ev->comm[TASK_COMM_LEN - 1] = '\0';
 +	ev->kind = kind;
 +	ev->step = step;
++	ev->obj = (unsigned long)obj;
 +	strscpy(ev->name, name, IOLAUS_NAME_LEN);
 +}
 +
-+void iolaus_point(const char *name)
++void iolaus_point_obj(const char *name, const void *obj)
 +{
 +	unsigned long flags;
 +	u64 deadline;
 +	u32 timeout;
 +	int i, idx = -1;
 +
-+	if (!READ_ONCE(iolaus_armed))
++	if (!READ_ONCE(iolaus_armed) && !READ_ONCE(iolaus_tracing))
 +		return;
 +
 +	raw_spin_lock_irqsave(&iolaus_lock, flags);
++	if (iolaus_tracing)
++		iolaus_log('E', -1, name, obj);
 +	if (!iolaus_armed) {
 +		raw_spin_unlock_irqrestore(&iolaus_lock, flags);
 +		return;
@@ -135,12 +152,12 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +		}
 +	}
 +	if (idx < 0) {
-+		iolaus_log('F', -1, name);
++		iolaus_log('F', -1, name, obj);
 +		raw_spin_unlock_irqrestore(&iolaus_lock, flags);
 +		return;
 +	}
 +	iolaus_steps[idx].claimed = true;
-+	iolaus_log('A', idx, name);
++	iolaus_log('A', idx, name, obj);
 +	timeout = iolaus_timeout_ms;
 +	raw_spin_unlock_irqrestore(&iolaus_lock, flags);
 +
@@ -160,20 +177,20 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +
 +	raw_spin_lock_irqsave(&iolaus_lock, flags);
 +	if (!iolaus_armed) {
-+		iolaus_log('D', idx, name);
++		iolaus_log('D', idx, name, obj);
 +	} else if (iolaus_cursor == idx) {
 +		iolaus_cursor++;
-+		iolaus_log('P', idx, name);
++		iolaus_log('P', idx, name, obj);
 +	} else {
 +		/* Our turn never came: stop enforcing the rest. */
 +		iolaus_armed = false;
 +		iolaus_failed = true;
-+		iolaus_log('T', idx, name);
++		iolaus_log('T', idx, name, obj);
 +	}
 +	raw_spin_unlock_irqrestore(&iolaus_lock, flags);
 +	wake_up_all(&iolaus_wq);
 +}
-+EXPORT_SYMBOL_GPL(iolaus_point);
++EXPORT_SYMBOL_GPL(iolaus_point_obj);
 +
 +static char *iolaus_read_user(const char __user *ubuf, size_t len)
 +{
@@ -262,17 +279,29 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	.write = schedule_write,
 +};
 +
++/* "name" or "name key": key (hex) plays the role of the object pointer. */
 +static ssize_t point_write(struct file *file, const char __user *ubuf,
 +			   size_t len, loff_t *ppos)
 +{
-+	char *buf;
++	unsigned long key = 0;
++	char *buf, *name, *rest;
 +
-+	if (len >= IOLAUS_NAME_LEN)
++	if (len >= 2 * IOLAUS_NAME_LEN)
 +		return -EINVAL;
 +	buf = iolaus_read_user(ubuf, len);
 +	if (IS_ERR(buf))
 +		return PTR_ERR(buf);
-+	iolaus_point(strim(buf));
++	rest = strim(buf);
++	name = strsep(&rest, " ");
++	if (rest && kstrtoul(strim(rest), 16, &key)) {
++		kfree(buf);
++		return -EINVAL;
++	}
++	if (strlen(name) >= IOLAUS_NAME_LEN) {
++		kfree(buf);
++		return -EINVAL;
++	}
++	iolaus_point_obj(name, (const void *)key);
 +	kfree(buf);
 +	return len;
 +}
@@ -295,12 +324,30 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	.write = disarm_write,
 +};
 +
++static ssize_t clear_write(struct file *file, const char __user *ubuf,
++			   size_t len, loff_t *ppos)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&iolaus_lock, flags);
++	iolaus_nevents = 0;
++	iolaus_dropped = 0;
++	raw_spin_unlock_irqrestore(&iolaus_lock, flags);
++	return len;
++}
++
++static const struct file_operations clear_fops = {
++	.owner = THIS_MODULE,
++	.write = clear_write,
++};
++
 +static int status_show(struct seq_file *m, void *v)
 +{
 +	unsigned long flags;
-+	int armed, failed, cursor, n, nev, dropped;
++	int armed, failed, cursor, n, nev, dropped, tracing;
 +
 +	raw_spin_lock_irqsave(&iolaus_lock, flags);
++	tracing = iolaus_tracing;
 +	armed = iolaus_armed;
 +	failed = iolaus_failed;
 +	cursor = iolaus_cursor;
@@ -308,8 +355,8 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	nev = iolaus_nevents;
 +	dropped = iolaus_dropped;
 +	raw_spin_unlock_irqrestore(&iolaus_lock, flags);
-+	seq_printf(m, "armed=%d cursor=%d steps=%d timed_out=%d events=%d dropped=%d\n",
-+		   armed, cursor, n, failed, nev, dropped);
++	seq_printf(m, "armed=%d cursor=%d steps=%d timed_out=%d tracing=%d events=%d dropped=%d\n",
++		   armed, cursor, n, failed, tracing, nev, dropped);
 +	return 0;
 +}
 +DEFINE_SHOW_ATTRIBUTE(status);
@@ -320,7 +367,7 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	unsigned long flags;
 +	int i, n;
 +
-+	evs = vmalloc(sizeof(iolaus_events));
++	evs = vmalloc(IOLAUS_MAX_EVENTS * sizeof(*evs));
 +	if (!evs)
 +		return -ENOMEM;
 +	raw_spin_lock_irqsave(&iolaus_lock, flags);
@@ -328,9 +375,9 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	memcpy(evs, iolaus_events, n * sizeof(*evs));
 +	raw_spin_unlock_irqrestore(&iolaus_lock, flags);
 +	for (i = 0; i < n; i++)
-+		seq_printf(m, "%d %llu %d %d %s %c %d %s\n", i, evs[i].ts,
++		seq_printf(m, "%d %llu %d %d %s %c %d %lx %s\n", i, evs[i].ts,
 +			   evs[i].cpu, evs[i].pid, evs[i].comm, evs[i].kind,
-+			   evs[i].step, evs[i].name);
++			   evs[i].step, evs[i].obj, evs[i].name);
 +	vfree(evs);
 +	return 0;
 +}
@@ -338,7 +385,12 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +
 +static int __init iolaus_init(void)
 +{
-+	struct dentry *dir = debugfs_create_dir("iolaus", NULL);
++	struct dentry *dir;
++
++	iolaus_events = vmalloc(IOLAUS_MAX_EVENTS * sizeof(*iolaus_events));
++	if (!iolaus_events)
++		return -ENOMEM;
++	dir = debugfs_create_dir("iolaus", NULL);
 +
 +	debugfs_create_file("schedule", 0600, dir, NULL, &schedule_fops);
 +	debugfs_create_file("point", 0200, dir, NULL, &point_fops);
@@ -346,6 +398,8 @@ diff -ruN a/kernel/iolaus.c b/kernel/iolaus.c
 +	debugfs_create_file("status", 0400, dir, NULL, &status_fops);
 +	debugfs_create_file("events", 0400, dir, NULL, &events_fops);
 +	debugfs_create_u32("timeout_ms", 0600, dir, &iolaus_timeout_ms);
++	debugfs_create_bool("trace", 0600, dir, &iolaus_tracing);
++	debugfs_create_file("clear", 0200, dir, NULL, &clear_fops);
 +	return 0;
 +}
 +late_initcall(iolaus_init);

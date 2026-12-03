@@ -1,7 +1,7 @@
 """iolaus <command>
 
-Host commands:   case init, agent, build, replay, tlc, schedule, ledger, verdict
-In the sandbox:  build, replay, tlc, schedule, ledger, verdict (forwarded to the host)
+Host commands:   case init, agent, build, replay, tlc, schedule, trace, conform, ledger, verdict
+In the sandbox:  the same without case init and agent (forwarded to the host)
 """
 
 import argparse
@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 
-SANDBOX_COMMANDS = {"build", "replay", "tlc", "schedule", "ledger", "verdict"}
+SANDBOX_COMMANDS = {"build", "replay", "tlc", "schedule", "trace", "conform", "ledger", "verdict"}
 
 
 def _run_dir(args) -> Path:
@@ -61,7 +61,23 @@ def cmd_tlc(args):
 
 def cmd_schedule(args):
     from .schedule import derive
-    r = derive(_run_dir(args), args.from_, Path(args.mapping).resolve(), args.timeout_ms)
+    r = derive(_run_dir(args), args.from_, args.timeout_ms)
+    print(json.dumps(r, indent=2))
+    return 0 if "error" not in r else 1
+
+
+def cmd_trace(args):
+    from .trace import collect
+    r = collect(_run_dir(args), args.build, Path(args.trigger).resolve(), args.arg, args.runs,
+                args.timeout, args.cpus, args.cmdline)
+    print(json.dumps(r, indent=2))
+    return 0 if "error" not in r else 1
+
+
+def cmd_conform(args):
+    from .conform import conform
+    r = conform(_run_dir(args), args.trace, Path(args.spec).resolve(), Path(args.cfg).resolve(),
+                args.key, args.workers, args.timeout, args.heap)
     print(json.dumps(r, indent=2))
     return 0 if "error" not in r else 1
 
@@ -88,6 +104,11 @@ def cmd_ledger(args):
                      f"{res.get('violation', {}).get('name', '')}")
         elif c["tool"] == "schedule" and c["status"] == "ok":
             brief = f"from={res['from']} steps={len(res['steps'])}"
+        elif c["tool"] == "trace" and c["status"] == "ok":
+            brief = f"slices={len(res['slice_lengths'])} reports={[r['title'] for r in res['reports']]}"
+        elif c["tool"] == "conform" and c["status"] == "ok":
+            brief = (f"fixes={res['fixes_mode']} checked={res['checked']} "
+                     f"accepted_all={res['accepted_all']} rejected={res['rejected']}")
         print(f"{c['id']}  {c['status']:8} {json.dumps(c['args'])[:100]}  {brief}")
 
 
@@ -116,8 +137,8 @@ def parser():
     ci.set_defaults(func=cmd_case_init)
 
     for name, func in (("agent", cmd_agent), ("build", cmd_build), ("replay", cmd_replay),
-                       ("tlc", cmd_tlc), ("schedule", cmd_schedule), ("ledger", cmd_ledger),
-                       ("verdict", cmd_verdict)):
+                       ("tlc", cmd_tlc), ("schedule", cmd_schedule), ("trace", cmd_trace),
+                       ("conform", cmd_conform), ("ledger", cmd_ledger), ("verdict", cmd_verdict)):
         s = sub.add_parser(name)
         s.add_argument("--run", help="run directory (default: $IOLAUS_RUN or .)")
         s.set_defaults(func=func)
@@ -149,8 +170,24 @@ def parser():
             s.add_argument("--heap", default="4g")
         elif name == "schedule":
             s.add_argument("--from", dest="from_", required=True, help="id of a TLC call")
-            s.add_argument("--mapping", required=True)
             s.add_argument("--timeout-ms", type=int, default=10000)
+        elif name == "trace":
+            s.add_argument("--build", required=True)
+            s.add_argument("--trigger", required=True)
+            s.add_argument("--arg", action="append", default=[])
+            s.add_argument("--runs", type=int, default=5)
+            s.add_argument("--timeout", type=int, default=300)
+            s.add_argument("--cpus", type=int, default=4)
+            s.add_argument("--cmdline", default="")
+        elif name == "conform":
+            s.add_argument("--trace", required=True, help="id of a trace call")
+            s.add_argument("--spec", required=True)
+            s.add_argument("--cfg", required=True)
+            s.add_argument("--key", action="append", default=[],
+                           help="check only slices with this object key (default: all)")
+            s.add_argument("--workers", type=int, default=1)
+            s.add_argument("--timeout", type=int, default=600)
+            s.add_argument("--heap", default="2g")
         elif name == "ledger":
             s.add_argument("id", nargs="?")
     return p

@@ -9,9 +9,10 @@ writes the replay. This repository provides what the agent's work is checked
 with: tools whose calls are recorded in a ledger. The verdict is computed from
 that ledger, not from the agent's report.
 
-Status: M1 (replay infrastructure) and M2 (TLC checks, schedules derived from
-counterexamples, verdict). Still to come: the kernel semantics library (M3),
-trace conformance (M4), and fix-chain selection (M5).
+Status: M1 (replay infrastructure), M2 (TLC checks, schedules derived from
+counterexamples, verdict), M3 (kernel semantics library, hand-written) and
+M4 (trace conformance). Still to come: automatic generation of the
+primitive library (M5) and fix-chain selection (M6).
 
 ## Layout
 
@@ -25,16 +26,21 @@ iolaus/
   oracle.py                kernel reports via reFuzz's kernel_report_tool
   tlc.py                   TLC on a model snapshot, FIX_* constants on or off
   schedule.py              replay schedule from a TLC counterexample
-  verdict.py               K1-K4 and the verdict, from the ledger alone
+  trace.py                 kernel traces: every point reached, split per object
+  conform.py               can the model produce each trace slice (TLC)
+  verdict.py               K1-K5 and the verdict, from the ledger alone
   ledger.py                tool-call ledger (records/ledger.jsonl)
   agent/runner.py          the agent in a bwrap sandbox
   agent/broker.py          forwards sandboxed tool calls to the host
   agent/task.md            default task statement (goal, tools, deliverable)
 kernel/
-  iolaus-sched.patch       iolaus_point(name) and its debugfs control
+  iolaus-sched.patch       iolaus_point(name), iolaus_point_obj(name, obj),
+                           schedules, tracing, and their debugfs control
   configs/replay.config    sanitizers and options every replay kernel has
-guest/iolaus_user.h        iolaus_point() for trigger programs
-tla/                       kernel semantics library (M3), on TLC's library path
+guest/iolaus_user.h        iolaus_point() and iolaus_point_obj() for triggers
+tla/                       kernel semantics library, on TLC's library path:
+                           Alloc, Kref, Lock, RCU, Workqueue (see tla/README.md)
+tla/tests/                 litmus self-checks of the library
 tests/                     unit tests; tests/smoke/ end-to-end on v6.14
 ```
 
@@ -71,7 +77,9 @@ Builds and replays can also be run directly on the host:
 iolaus build  --run RUN --name NAME [--patch P]... [--revert P]... [--config F]... [--jobs 2]
 iolaus replay --run RUN --build NAME --trigger T.c [--arg A]... [--schedule S.json] [--kmemleak]
 iolaus tlc      --run RUN --spec M.tla --cfg M.cfg --fixes on|off|as-is
-iolaus schedule --run RUN --from TLC_ID --mapping MAPPING.json
+iolaus schedule --run RUN --from TLC_ID
+iolaus trace    --run RUN --build NAME --trigger T.c [--runs N]
+iolaus conform  --run RUN --trace TRACE_ID --spec M.tla --cfg M.cfg [--key K]...
 iolaus ledger   --run RUN [ID]
 iolaus verdict  --run RUN
 ```
@@ -84,11 +92,26 @@ iolaus verdict  --run RUN
 | K2 | the same model (same hash, ignoring `FIX_*` values) with every `FIX_*` on: no violation, or a counterexample | `tlc --fixes on` |
 | K3 | a kernel without the fix reproduces the original bug (a report with one of the case's bug titles) | `replay` |
 | K4 | a kernel with the fix, replayed with a schedule derived from a K2 counterexample, passes every step and reports a problem | `schedule`, `replay` |
+| K5 | the K2 model can produce every slice of a trace of a kernel with the fix | `trace`, `conform` |
 
 `incomplete` needs K4. It names the chain and whether K2 violated the same
 property as K1 (the original defect remains) or another (the fix introduced a
-new violation). `no_violation_found` needs K1, a clean K2 and K3, within the
-config's bounds. Anything else is `undecided`, with what is missing.
+new violation). `no_violation_found` needs K1, a clean K2, K3, and K5 for that
+model with no rejected conformance check of it on a kernel with the fix,
+within the config's bounds. Anything else is `undecided`, with what is
+missing.
+
+## Models
+
+A model defines `Init`, `Next`, `vars`, and a variable `iolausEv` that each
+step sets to the schedule points it passes (`<<>>` for none). The schedule
+of a counterexample is the concatenation of `iolausEv` over its steps.
+Conformance wraps the model in a module Iolaus generates: each step must be
+a real step (`vars' /= vars`) whose `iolausEv` matches the next events of the
+slice, and a slice is accepted if TLC can consume all of it. A rejected slice
+reports the longest prefix the model produces and the event it is stuck at.
+The traced build decides whether the model is checked with its fixes on or
+off.
 
 Built trees and objects are cached under `$IOLAUS_CACHE` (default
 `~/.cache/iolaus`). A tree is keyed by the source path and the sched patch,
@@ -98,15 +121,18 @@ recompiled.
 
 ## Schedule points
 
-`iolaus_point("name")` in the kernel, or `iolaus_point("name")` from
-`iolaus_user.h` in a trigger. While a schedule
+`iolaus_point("name")` or `iolaus_point_obj("name", obj)` in the kernel, and
+the same names from `iolaus_user.h` in a trigger (with a numeric key instead
+of a pointer). Point names contain no spaces. While a schedule
 `{"steps": [...], "timeout_ms": N}` is armed, a task reaching a point listed in
 the remaining steps waits until all earlier steps have passed. It sleeps where
 it can, and spins where it cannot (atomic context, softirq, any RCU read-side
 critical section).
 Points not listed pass immediately. A wait longer than `timeout_ms` abandons
-the schedule. Every arrival and pass is logged with task, CPU and step, in
-`/sys/kernel/debug/iolaus/events`.
+the schedule. Every arrival and pass is logged with task, CPU, step and
+object, in `/sys/kernel/debug/iolaus/events`. With tracing on
+(`/sys/kernel/debug/iolaus/trace`), every point reached is logged as well,
+whether or not a schedule is armed; tracing makes nothing wait.
 
 ## Tests
 

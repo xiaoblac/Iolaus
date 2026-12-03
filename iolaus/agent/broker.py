@@ -4,8 +4,8 @@ Builds and VMs run on the host. Inside the sandbox, `iolaus <command>` sends
 its argv and working directory over a Unix socket; the broker maps /work and
 /records to the run's directories, runs the command on the host with --run set
 to this run, and streams the output back. Only the tool commands are
-accepted (build, replay, tlc, schedule, ledger, verdict), and every absolute
-path must be under /work or /records.
+accepted (build, replay, tlc, schedule, trace, conform, ledger, verdict), and
+every absolute path must be under /work or /records.
 """
 
 import json
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .. import REPO
 
-ALLOWED = {"build", "replay", "tlc", "schedule", "ledger", "verdict"}
+ALLOWED = {"build", "replay", "tlc", "schedule", "trace", "conform", "ledger", "verdict"}
 FORBIDDEN_OPTS = {"--run"}
 SANDBOX = {"/work": "work", "/records": "records"}
 
