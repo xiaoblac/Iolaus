@@ -3,8 +3,9 @@
 Builds and VMs run on the host. Inside the sandbox, `iolaus <command>` sends
 its argv and working directory over a Unix socket; the broker maps /work and
 /records to the run's directories, runs the command on the host with --run set
-to this run, and streams the output back. Only build, replay and ledger are
-accepted, and every absolute path must be under /work or /records.
+to this run, and streams the output back. Only the tool commands are
+accepted (build, replay, tlc, schedule, ledger, verdict), and every absolute
+path must be under /work or /records.
 """
 
 import json
@@ -18,7 +19,7 @@ from pathlib import Path
 
 from .. import REPO
 
-ALLOWED = {"build", "replay", "ledger"}
+ALLOWED = {"build", "replay", "tlc", "schedule", "ledger", "verdict"}
 FORBIDDEN_OPTS = {"--run"}
 SANDBOX = {"/work": "work", "/records": "records"}
 
@@ -69,22 +70,24 @@ def serve(run: Path, sock: Path) -> socketserver.BaseServer:
                 self.send({"o": f"iolaus: {e}\n"})
                 self.send({"rc": 2})
                 return
-            p = subprocess.Popen([sys.executable, "-m", "iolaus.cli"] + args, cwd=cwd,
-                                 env=dict(os.environ, PYTHONPATH=str(REPO)),
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            try:
+            connected = True
+            with subprocess.Popen([sys.executable, "-m", "iolaus.cli"] + args, cwd=cwd,
+                                  env=dict(os.environ, PYTHONPATH=str(REPO)),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+                # If the client goes away, keep reading so the call is not
+                # blocked on a full pipe: it still finishes and is recorded.
                 for line in p.stdout:
-                    self.send({"o": mapper.back(line.decode(errors="replace"))})
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # the client went away; the call still finishes and is recorded
-            self.send_rc(p)
-
-        def send_rc(self, p):
-            rc = p.wait()
-            try:
-                self.send({"rc": rc})
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                    if connected:
+                        try:
+                            self.send({"o": mapper.back(line.decode(errors="replace"))})
+                        except (BrokenPipeError, ConnectionResetError):
+                            connected = False
+                rc = p.wait()
+            if connected:
+                try:
+                    self.send({"rc": rc})
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
     if sock.exists():
         sock.unlink()

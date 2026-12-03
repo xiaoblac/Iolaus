@@ -51,6 +51,7 @@ class RoundTripTest(unittest.TestCase):
                 self.assertEqual(other.returncode, 2)
             finally:
                 server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

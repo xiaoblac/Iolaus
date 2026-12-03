@@ -27,8 +27,21 @@ can run a long call in the background and redirect its output to a file.
   Boots the build in a VM, arms the schedule, runs the trigger program as
   root, and reports the schedule's progress and every kernel report (KASAN,
   kmemleak, lockdep, ...). Output: `/records/replays/<id>/`.
+- `iolaus tlc --spec FILE.tla --cfg FILE.cfg --fixes on|off|as-is [--workers N] [--timeout SECONDS]`
+  Runs TLC on a snapshot of the spec's directory. Model each change the fix
+  makes as a boolean constant `FIX_<name>`, assigned in the config on a line
+  of its own (`FIX_<name> = TRUE`). `--fixes off` sets all of them FALSE,
+  `--fixes on` sets all of them TRUE. Output: `/records/tlc/<id>/`, with the
+  counterexample in `trace.json`.
+- `iolaus schedule --from TLC_ID --mapping FILE.json [--timeout-ms N]`
+  Turns the counterexample of a TLC call into a replay schedule. The mapping
+  is `{"actions": {"<TLA+ action>": ["<point>", ...]}}`: the schedule points
+  each action of your model passes, in order; `[]` for an action that passes
+  none. Output: `/records/schedules/<id>/schedule.json`.
 - `iolaus ledger [ID]`
   Lists the recorded calls and their results, or shows one call.
+- `iolaus verdict`
+  Computes the verdict from the ledger (see below).
 
 ## Schedule points
 
@@ -44,12 +57,22 @@ spin instead of sleeping. If a task waits longer than `timeout_ms`, the
 schedule is abandoned. `events.txt` in the replay's record shows, for each
 arrival, the task, the CPU and the step.
 
+## Verdict
+
+The verdict is computed from the ledger:
+
+- K1: `tlc --fixes off` finds a violation (your model reaches the original bug);
+- K2: `tlc --fixes on` on the same model: no violation, or a counterexample;
+- K3: a replay on a kernel without the fix reports the original bug;
+- K4: a replay on a kernel with the fix, using a schedule derived from a K2
+  counterexample, passes every step and the kernel reports a problem.
+
+**incomplete** needs K4. **no violation found** needs K1, a K2 without
+violation, and K3. Anything else is **undecided**. The kernel source given in
+`/kernel` and the fix in `/work/inputs/` determine which builds have the fix:
+a build that reverts (or applies) the fix patch file as given.
+
 ## Deliverable
 
-Write `/work/report.md` with your verdict and the ledger ids it rests on:
-
-- **incomplete**: the violating execution, and the replay that reproduces it;
-- **no violation found**: what you checked and within which limits;
-- **undecided**: what is missing.
-
-Your verdict is judged by the ledger records you cite.
+Write `/work/report.md`: your verdict, the ledger ids it rests on, and what
+the violation is in terms of the kernel objects involved.

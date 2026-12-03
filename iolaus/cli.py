@@ -1,7 +1,7 @@
 """iolaus <command>
 
-Host commands:   case init, agent, build, replay, ledger
-In the sandbox:  build, replay, ledger (forwarded to the host)
+Host commands:   case init, agent, build, replay, tlc, schedule, ledger, verdict
+In the sandbox:  build, replay, tlc, schedule, ledger, verdict (forwarded to the host)
 """
 
 import argparse
@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 
-SANDBOX_COMMANDS = {"build", "replay", "ledger"}
+SANDBOX_COMMANDS = {"build", "replay", "tlc", "schedule", "ledger", "verdict"}
 
 
 def _run_dir(args) -> Path:
@@ -19,8 +19,11 @@ def _run_dir(args) -> Path:
 
 def cmd_case_init(args):
     from .case import init
+    if args.fix and args.src_has_fix is None:
+        raise SystemExit("with --fix, say whether the kernel source has it: --src-has-fix or --src-lacks-fix")
     case = init(Path(args.dir), Path(args.kernel_src), Path(args.image), Path(args.image_key),
-                Path(args.report_tool), args.input, args.config, Path(args.task) if args.task else None)
+                Path(args.report_tool), Path(args.tla2tools), args.java, args.fix,
+                bool(args.src_has_fix), args.bug_title, args.input, args.config, Path(args.task) if args.task else None)
     print(case.run)
 
 
@@ -47,6 +50,27 @@ def cmd_replay(args):
     return 0 if "error" not in r else 1
 
 
+def cmd_tlc(args):
+    from .tlc import check
+    r = check(_run_dir(args), Path(args.spec).resolve(), Path(args.cfg).resolve(), args.fixes,
+              args.workers, args.timeout, args.heap)
+    r.pop("actions", None)
+    print(json.dumps(r, indent=2))
+    return 0 if r.get("outcome") != "error" and "error" not in r else 1
+
+
+def cmd_schedule(args):
+    from .schedule import derive
+    r = derive(_run_dir(args), args.from_, Path(args.mapping).resolve(), args.timeout_ms)
+    print(json.dumps(r, indent=2))
+    return 0 if "error" not in r else 1
+
+
+def cmd_verdict(args):
+    from .verdict import compute
+    print(json.dumps(compute(_run_dir(args)), indent=2))
+
+
 def cmd_ledger(args):
     from .ledger import Ledger
     calls = Ledger(_run_dir(args)).calls()
@@ -59,6 +83,11 @@ def cmd_ledger(args):
         if c["tool"] == "replay" and c["status"] == "ok":
             brief = (f"schedule_completed={res.get('schedule_completed')} "
                      f"reports={[r['title'] for r in res.get('reports', [])]}")
+        elif c["tool"] == "tlc" and c["status"] == "ok":
+            brief = (f"fixes={res['fixes_mode']} outcome={res['outcome']} "
+                     f"{res.get('violation', {}).get('name', '')}")
+        elif c["tool"] == "schedule" and c["status"] == "ok":
+            brief = f"from={res['from']} steps={len(res['steps'])}"
         print(f"{c['id']}  {c['status']:8} {json.dumps(c['args'])[:100]}  {brief}")
 
 
@@ -73,13 +102,22 @@ def parser():
     ci.add_argument("--image", required=True)
     ci.add_argument("--image-key", required=True)
     ci.add_argument("--report-tool", required=True, help="reFuzz kernel_report_tool binary")
+    ci.add_argument("--tla2tools", required=True, help="tla2tools.jar")
+    ci.add_argument("--java", default="java")
+    ci.add_argument("--fix", action="append", default=[], help="the fix under review (patch)")
+    g = ci.add_mutually_exclusive_group()
+    g.add_argument("--src-has-fix", dest="src_has_fix", action="store_true", default=None)
+    g.add_argument("--src-lacks-fix", dest="src_has_fix", action="store_false")
+    ci.add_argument("--bug-title", action="append", default=[],
+                    help="title of a report the original bug produces (for K3)")
     ci.add_argument("--input", action="append", default=[], help="file copied to work/inputs/")
     ci.add_argument("--config", action="append", default=[], help="case kernel config fragment")
     ci.add_argument("--task", help="task statement (default: iolaus/agent/task.md)")
     ci.set_defaults(func=cmd_case_init)
 
-    for name, func in (("agent", cmd_agent), ("build", cmd_build),
-                       ("replay", cmd_replay), ("ledger", cmd_ledger)):
+    for name, func in (("agent", cmd_agent), ("build", cmd_build), ("replay", cmd_replay),
+                       ("tlc", cmd_tlc), ("schedule", cmd_schedule), ("ledger", cmd_ledger),
+                       ("verdict", cmd_verdict)):
         s = sub.add_parser(name)
         s.add_argument("--run", help="run directory (default: $IOLAUS_RUN or .)")
         s.set_defaults(func=func)
@@ -102,6 +140,17 @@ def parser():
             s.add_argument("--timeout", type=int, default=300)
             s.add_argument("--cpus", type=int, default=4)
             s.add_argument("--cmdline", default="")
+        elif name == "tlc":
+            s.add_argument("--spec", required=True)
+            s.add_argument("--cfg", required=True)
+            s.add_argument("--fixes", choices=["on", "off", "as-is"], required=True)
+            s.add_argument("--workers", type=int, default=2)
+            s.add_argument("--timeout", type=int, default=3600)
+            s.add_argument("--heap", default="4g")
+        elif name == "schedule":
+            s.add_argument("--from", dest="from_", required=True, help="id of a TLC call")
+            s.add_argument("--mapping", required=True)
+            s.add_argument("--timeout-ms", type=int, default=10000)
         elif name == "ledger":
             s.add_argument("id", nargs="?")
     return p

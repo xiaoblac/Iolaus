@@ -73,6 +73,7 @@ def run_agent(run: Path, timeout: int, claude: str | None) -> dict:
     with open(adir / "stream.jsonl", "wb") as out, open(adir / "stderr.log", "wb") as err:
         rc = subprocess.run(cmd, env=env, stdout=out, stderr=err).returncode
     server.shutdown()
+    server.server_close()
     version = subprocess.run([claude, "--version"], stdout=subprocess.PIPE).stdout.decode().strip()
     meta = {"model": model, "harness": f"claude-code {version}", "start": start,
             "end": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "timeout_s": timeout, "exit": rc}
